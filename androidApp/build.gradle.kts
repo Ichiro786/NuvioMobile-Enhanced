@@ -35,6 +35,9 @@ fun envOrLocalProperty(key: String): String? =
 val legacyUpdateCompatSigning = envOrLocalProperty("NUVIO_LEGACY_UPDATE_COMPAT_SIGNING")
     ?.toBooleanStrictOrNull()
     ?: true
+val debugUpdateCompatSigning = envOrLocalProperty("NUVIO_DEBUG_UPDATE_COMPAT_SIGNING")
+    ?.toBooleanStrictOrNull()
+    ?: false
 val legacyUpdateCompatKeystore = file("${System.getProperty("user.home")}/.android/debug.keystore")
 val sentryAuthToken = envOrLocalProperty("SENTRY_AUTH_TOKEN")
 val sentryOrg = envOrLocalProperty("SENTRY_ORG")
@@ -50,6 +53,10 @@ val requestedTaskNames = gradle.startParameter.taskNames.map { it.substringAfter
 val buildsReleaseApks = requestedTaskNames.any {
     it.startsWith("assemble", ignoreCase = true) && it.endsWith("Release", ignoreCase = true)
 }
+val arm64OnlyApk = providers.gradleProperty("nuvioArm64Only")
+    .map { it.toBoolean() }
+    .orElse(false)
+    .get()
 
 android {
     namespace = "com.nuvio.android"
@@ -66,6 +73,20 @@ android {
                 keyAlias = "androiddebugkey"
                 keyPassword = "android"
             } else if (releaseKeystore != null && releaseStorePassword != null && releaseKeyAlias != null && releaseKeyPassword != null) {
+                storeFile = releaseKeystore
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+        create("debugUpdateCompat") {
+            if (debugUpdateCompatSigning) {
+                check(releaseKeystore != null && releaseStorePassword != null && releaseKeyAlias != null && releaseKeyPassword != null) {
+                    "NUVIO_DEBUG_UPDATE_COMPAT_SIGNING requires the complete NUVIO_RELEASE_* signing configuration."
+                }
+                check(releaseKeystore!!.exists()) {
+                    "NUVIO_DEBUG_UPDATE_COMPAT_SIGNING keystore does not exist: ${releaseKeystore.path}"
+                }
                 storeFile = releaseKeystore
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
@@ -116,14 +137,23 @@ android {
 
     splits {
         abi {
-            isEnable = buildsReleaseApks
+            isEnable = buildsReleaseApks || arm64OnlyApk
             reset()
-            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
-            isUniversalApk = buildsReleaseApks
+            if (arm64OnlyApk) {
+                include("arm64-v8a")
+            } else {
+                include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+            }
+            isUniversalApk = buildsReleaseApks && !arm64OnlyApk
         }
     }
 
     buildTypes {
+        getByName("debug") {
+            if (debugUpdateCompatSigning) {
+                signingConfig = signingConfigs.getByName("debugUpdateCompat")
+            }
+        }
         getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true

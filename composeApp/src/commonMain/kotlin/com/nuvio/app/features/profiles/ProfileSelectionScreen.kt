@@ -59,6 +59,8 @@ import coil3.compose.AsyncImage
 import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.core.auth.AuthState
 import com.nuvio.app.core.ui.ProfileMeshBackground
+import com.nuvio.app.core.ui.nuvio
+import com.nuvio.app.core.ui.nuvioPlatformExtraTopPadding
 import com.nuvio.app.features.settings.MemberBrandWordmark
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -110,6 +112,7 @@ fun ProfileSelectionScreen(
     }
 
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val minimumTopPadding = MaterialTheme.nuvio.spacing.screenTop + nuvioPlatformExtraTopPadding
     val backgroundProfile = profileState.activeProfile ?: profileState.profiles.firstOrNull()
     val backgroundProfileColor = remember(backgroundProfile) {
         backgroundProfile?.avatarColorHex?.let(::parseHexColor) ?: Color(0xFF1E88E5)
@@ -150,7 +153,7 @@ fun ProfileSelectionScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = statusBarTop)
+                .padding(top = maxOf(statusBarTop, minimumTopPadding))
                 .then(
                     if (isTabletLayout) {
                         Modifier

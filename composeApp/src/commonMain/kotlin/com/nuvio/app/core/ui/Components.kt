@@ -148,6 +148,7 @@ fun NuvioScreenHeader(
 ) {
     val tokens = MaterialTheme.nuvio
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val minimumTopPadding = tokens.spacing.screenTop + nuvioPlatformExtraTopPadding
     val nativeDetailNavigation = LocalUseNativeNavigation.current &&
         !LocalNativeNavigationBarHidden.current &&
         onBack != null
@@ -162,7 +163,13 @@ fun NuvioScreenHeader(
         )
         return
     }
-    val resolvedTopPadding = topPadding ?: if (includeStatusBarPadding) statusBarTop else NuvioTokens.Space.none
+    val resolvedTopPadding = topPadding ?: if (includeStatusBarPadding) {
+        // Sticky headers can be pinned outside LazyColumn's content padding. Keep the
+        // app-owned design spacing when the system status-bar inset becomes zero.
+        maxOf(statusBarTop, minimumTopPadding)
+    } else {
+        NuvioTokens.Space.none
+    }
     Box(
         modifier = modifier.fillMaxWidth(),
     ) {
