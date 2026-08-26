@@ -1,0 +1,219 @@
+name: Build ARM64 debug APK after merged PR
+
+on:
+  pull_request:
+    types:
+      - closed
+    branches:
+      - enhanced
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nuvio-arm64-debug-${{ github.event.pull_request.merge_commit_sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build-arm64-debug:
+    name: Build Nuvio Enhanced ARM64 debug APK
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_PROPERTIES_BASE64: ${{ secrets.NUVIO_LOCAL_PROPERTIES_BASE64 }}
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.NUVIO_RELEASE_KEYSTORE_BASE64 }}
+      EXPECTED_ANDROID_SIGNING_SHA256: 4d87e3d92c54ae0efcdebb75dd08b8cfca1eace052198ed3b8f3f552533a21e3
+      EXPECTED_APPLICATION_ID: com.nuvio.enhanced
+      SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && github.ref || github.event.pull_request.merge_commit_sha || github.sha }}
+      SOURCE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha || github.sha }}
+      SOURCE_BRANCH: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.event.pull_request.head.ref || github.ref_name }}
+      REQUIRED_FIX_COMMIT: e4cc0a08
+
+    steps:
+      - name: Check out the requested source ref
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          fetch-depth: 1
+
+      - name: Verify the requested source commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          checked_out_commit="$(git rev-parse HEAD)"
+          if [[ "${checked_out_commit}" != "${SOURCE_COMMIT}" ]]; then
+            echo "Checked-out commit mismatch: expected ${SOURCE_COMMIT}, got ${checked_out_commit}." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${REQUIRED_FIX_COMMIT}" "${checked_out_commit}"; then
+            echo "Required fix commit ${REQUIRED_FIX_COMMIT} is not contained in ${checked_out_commit}." >&2
+            exit 1
+          fi
+          echo "Building ${checked_out_commit} from ${SOURCE_BRANCH}; contains fix ${REQUIRED_FIX_COMMIT}."
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Require compatible signing credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "${RELEASE_PROPERTIES_BASE64}" ]] || missing+=(NUVIO_LOCAL_PROPERTIES_BASE64)
+          [[ -n "${RELEASE_KEYSTORE_BASE64}" ]] || missing+=(NUVIO_RELEASE_KEYSTORE_BASE64)
+          if (( ${#missing[@]} > 0 )); then
+            echo "Missing required encrypted signing secrets: ${missing[*]}" >&2
+            echo "The ARM64 debug APK is intentionally not built unsigned or with a new certificate." >&2
+            exit 1
+          fi
+
+      - name: Configure secure build properties
+        shell: bash
+        run: |
+          set -euo pipefail
+          keystore_path="${RUNNER_TEMP}/nuvio-release.jks"
+          printf '%s' "${RELEASE_KEYSTORE_BASE64}" | base64 --decode > "${keystore_path}"
+          printf '%s' "${RELEASE_PROPERTIES_BASE64}" | base64 --decode > local.properties
+
+          # The encoded file may contain a machine-specific keystore path. Replace it
+          # only in the runner copy; never write credentials or key material to Git.
+          sed -i -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_STORE_FILE)[[:space:]]*=/d' local.properties
+          printf '\nNUVIO_RELEASE_STORE_FILE=%s\n' "${keystore_path}" >> local.properties
+          printf 'NUVIO_DEBUG_UPDATE_COMPAT_SIGNING=true\n' >> local.properties
+
+      - name: Build the full ARM64 debug variant
+        run: |
+          ./gradlew :androidApp:clean :androidApp:assembleFullDebug \
+            -Pnuvio.android.distribution=full \
+            -PnuvioArm64Only=true \
+            -PnuvioDebugApplicationId="${EXPECTED_APPLICATION_ID}" \
+            --stacktrace
+
+      - name: Verify package, version, ABI, and signing certificate
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "${sdk_root}" ]]; then
+            echo "The Android SDK path is not configured." >&2
+            exit 1
+          fi
+          build_tools_dir="$(
+            find "${sdk_root}/build-tools" -mindepth 1 -maxdepth 1 -type d -print |
+              sort -V | tail -n 1
+          )"
+          apksigner="${build_tools_dir}/apksigner"
+          aapt2="${build_tools_dir}/aapt2"
+          [[ -x "${apksigner}" ]] || { echo "apksigner was not found." >&2; exit 1; }
+          [[ -x "${aapt2}" ]] || { echo "aapt2 was not found." >&2; exit 1; }
+
+          mapfile -t apks < <(
+            find androidApp/build/outputs/apk/full/debug -maxdepth 1 -type f -name '*.apk' -print | sort
+          )
+          if (( ${#apks[@]} != 1 )); then
+            echo "Expected exactly one ARM64 debug APK, found ${#apks[@]}." >&2
+            printf '%s\n' "${apks[@]}" >&2
+            exit 1
+          fi
+          source_apk="${apks[0]}"
+          badging="$(${aapt2} dump badging "${source_apk}")"
+
+          package_name="$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<<"${badging}")"
+          version_code="$(sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p" <<<"${badging}")"
+          expected_version_code="$(sed -n 's/^CURRENT_PROJECT_VERSION=//p' iosApp/Configuration/Version.xcconfig | head -n 1)"
+          if [[ "${package_name}" != "${EXPECTED_APPLICATION_ID}" ]]; then
+            echo "Application ID mismatch: expected ${EXPECTED_APPLICATION_ID}, got ${package_name}." >&2
+            exit 1
+          fi
+          if [[ "${version_code}" != "${expected_version_code}" ]]; then
+            echo "Unexpected version code: expected ${expected_version_code}, got ${version_code}." >&2
+            exit 1
+          fi
+
+          native_code="$(sed -n "s/^native-code: //p" <<<"${badging}")"
+          [[ "${native_code}" == *"arm64-v8a"* ]] || {
+            echo "The APK does not contain arm64-v8a native code: ${native_code}" >&2
+            exit 1
+          }
+          for forbidden_abi in armeabi-v7a x86 x86_64; do
+            [[ "${native_code}" != *"${forbidden_abi}"* ]] || {
+              echo "Unexpected ABI ${forbidden_abi} is present in the APK." >&2
+              exit 1
+            }
+          done
+
+          expected_digest="$(printf '%s' "${EXPECTED_ANDROID_SIGNING_SHA256}" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          actual_digest="$(${apksigner} verify --print-certs "${source_apk}" |
+            sed -n -E 's/^.*certificate SHA-256 digest:[[:space:]]*//p' |
+            head -n 1 | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          if [[ -z "${actual_digest}" ]]; then
+            echo "Could not read the APK signing certificate." >&2
+            exit 1
+          fi
+          if [[ "${actual_digest}" != "${expected_digest}" ]]; then
+            echo "Signing certificate mismatch." >&2
+            echo "Expected: ${expected_digest}" >&2
+            echo "Actual:   ${actual_digest}" >&2
+            echo "This APK cannot update an existing Nuvio Enhanced installation." >&2
+            exit 1
+          fi
+
+          output_apk="${GITHUB_WORKSPACE}/nuvio-enhanced-arm64-debug.apk"
+          cp "${source_apk}" "${output_apk}"
+          echo "apk_path=${output_apk}" >> "${GITHUB_OUTPUT}"
+          echo "Verified ${output_apk}: package=${package_name}, versionCode=${version_code}, native-code=${native_code}, signing=${actual_digest}"
+
+      - name: Upload ARM64 debug APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: nuvio-enhanced-arm64-debug
+          path: ${{ steps.verify.outputs.apk_path }}
+          if-no-files-found: error
+
+      - name: Publish ARM64 debug APK release asset
+        shell: bash
+        env:
+          APK_PATH: ${{ steps.verify.outputs.apk_path }}
+        run: |
+          set -euo pipefail
+          release_tag="arm64-debug-status-bar-insets-${GITHUB_RUN_ID}"
+          release_title="Nuvio Enhanced ARM64 Debug - status-bar-insets"
+          notes_file="${RUNNER_TEMP}/arm64-debug-release-notes.md"
+          expected_version_code="$(sed -n 's/^CURRENT_PROJECT_VERSION=//p' iosApp/Configuration/Version.xcconfig | head -n 1)"
+          expected_version_name="$(sed -n 's/^MARKETING_VERSION=//p' iosApp/Configuration/Version.xcconfig | head -n 1)"
+          {
+            echo "ARM64-only Full Debug APK containing the status-bar inset fix."
+            echo
+            echo "- Source commit: ${SOURCE_COMMIT}"
+            echo "- Fix commit: ${REQUIRED_FIX_COMMIT}"
+            echo "- Branch: ${SOURCE_BRANCH}"
+            echo "- Version: ${expected_version_name}"
+            echo "- Version code: ${expected_version_code}"
+            echo "- ABI: arm64-v8a"
+            echo "- Build type: Full Debug"
+            echo "- Package: ${EXPECTED_APPLICATION_ID}"
+            echo "- Signing certificate: matches the repository's expected SHA-256 certificate"
+            echo
+            echo "Download: nuvio-enhanced-arm64-debug.apk."
+          } > "${notes_file}"
+
+          if gh release view "${release_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Refusing to overwrite existing release ${release_tag}." >&2
+            exit 1
+          fi
+          gh release create "${release_tag}" "${APK_PATH}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${SOURCE_COMMIT}" \
+            --title "${release_title}" \
+            --notes-file "${notes_file}" \
+            --prerelease
