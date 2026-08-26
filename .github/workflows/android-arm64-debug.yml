@@ -6,6 +6,7 @@ on:
       - closed
     branches:
       - enhanced
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -17,7 +18,7 @@ concurrency:
 jobs:
   build-arm64-debug:
     name: Build Nuvio Enhanced ARM64 debug APK
-    if: github.event.pull_request.merged == true
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -26,13 +27,32 @@ jobs:
       RELEASE_KEYSTORE_BASE64: ${{ secrets.NUVIO_RELEASE_KEYSTORE_BASE64 }}
       EXPECTED_ANDROID_SIGNING_SHA256: 4d87e3d92c54ae0efcdebb75dd08b8cfca1eace052198ed3b8f3f552533a21e3
       EXPECTED_APPLICATION_ID: com.nuvio.enhanced
+      SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && github.ref || github.event.pull_request.merge_commit_sha || github.sha }}
+      SOURCE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha || github.sha }}
+      SOURCE_BRANCH: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.event.pull_request.head.ref || github.ref_name }}
+      REQUIRED_FIX_COMMIT: e4cc0a08
 
     steps:
-      - name: Check out the merged commit
+      - name: Check out the requested source ref
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          ref: ${{ env.SOURCE_REF }}
           fetch-depth: 1
+
+      - name: Verify the requested source commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          checked_out_commit="$(git rev-parse HEAD)"
+          if [[ "${checked_out_commit}" != "${SOURCE_COMMIT}" ]]; then
+            echo "Checked-out commit mismatch: expected ${SOURCE_COMMIT}, got ${checked_out_commit}." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${REQUIRED_FIX_COMMIT}" "${checked_out_commit}"; then
+            echo "Required fix commit ${REQUIRED_FIX_COMMIT} is not contained in ${checked_out_commit}." >&2
+            exit 1
+          fi
+          echo "Building ${checked_out_commit} from ${SOURCE_BRANCH}; contains fix ${REQUIRED_FIX_COMMIT}."
 
       - name: Set up Java
         uses: actions/setup-java@v5
@@ -164,31 +184,36 @@ jobs:
         shell: bash
         env:
           APK_PATH: ${{ steps.verify.outputs.apk_path }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
         run: |
           set -euo pipefail
-          release_tag="arm64-debug-${GITHUB_RUN_ID}"
-          release_title="Nuvio Enhanced ARM64 Debug ${GITHUB_RUN_NUMBER}"
+          release_tag="arm64-debug-status-bar-insets-${GITHUB_RUN_ID}"
+          release_title="Nuvio Enhanced ARM64 Debug - status-bar-insets"
           notes_file="${RUNNER_TEMP}/arm64-debug-release-notes.md"
           expected_version_code="$(sed -n 's/^CURRENT_PROJECT_VERSION=//p' iosApp/Configuration/Version.xcconfig | head -n 1)"
+          expected_version_name="$(sed -n 's/^MARKETING_VERSION=//p' iosApp/Configuration/Version.xcconfig | head -n 1)"
           {
-            echo "ARM64-only debug APK built automatically after merging PR #${{ github.event.pull_request.number }}."
+            echo "ARM64-only Full Debug APK containing the status-bar inset fix."
             echo
-            echo "- Commit: ${MERGE_SHA}"
-            echo "- Package: ${EXPECTED_APPLICATION_ID}"
+            echo "- Source commit: ${SOURCE_COMMIT}"
+            echo "- Fix commit: ${REQUIRED_FIX_COMMIT}"
+            echo "- Branch: ${SOURCE_BRANCH}"
+            echo "- Version: ${expected_version_name}"
             echo "- Version code: ${expected_version_code}"
             echo "- ABI: arm64-v8a"
-            echo "- Signing certificate: verified against the repository's update-compatible SHA-256 certificate"
+            echo "- Build type: Full Debug"
+            echo "- Package: ${EXPECTED_APPLICATION_ID}"
+            echo "- Signing certificate: matches the repository's expected SHA-256 certificate"
             echo
             echo "Download: nuvio-enhanced-arm64-debug.apk."
           } > "${notes_file}"
 
           if gh release view "${release_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${release_tag}" "${APK_PATH}" --repo "${GITHUB_REPOSITORY}" --clobber
-          else
-            gh release create "${release_tag}" "${APK_PATH}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --target "${MERGE_SHA}" \
-              --title "${release_title}" \
-              --notes-file "${notes_file}"
+            echo "Refusing to overwrite existing release ${release_tag}." >&2
+            exit 1
           fi
+          gh release create "${release_tag}" "${APK_PATH}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${SOURCE_COMMIT}" \
+            --title "${release_title}" \
+            --notes-file "${notes_file}" \
+            --prerelease
